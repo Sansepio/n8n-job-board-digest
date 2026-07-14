@@ -1,0 +1,364 @@
+{
+  "name": "Job Board Digest — dedupe, retry, daily email",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 7
+            }
+          ]
+        }
+      },
+      "id": "b290ec8e-4caf-454b-923f-7cbbeed961a7",
+      "name": "Every Morning at 7",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -288,
+        -768
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "b5fbdf98-1dba-469d-ab11-772e52b1d429",
+      "name": "Read Existing Jobs",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -96,
+        -768
+      ],
+      "notes": "Fails the run on error, on purpose. See Normalize & Deduplicate."
+    },
+    {
+      "parameters": {
+        "jsCode": "// One search per query. Returning N items makes the HTTP node downstream run\n// N times and fan out on its own — no Loop Over Items node needed.\nconst queries = [\n  'Full Stack .NET Developer',\n  '.NET Backend Developer',\n  'C# Developer',\n];\n\nreturn queries.map((q) => ({ json: { query: q } }));\n"
+      },
+      "id": "4817f196-7c1a-443a-8a91-f1b8b1a91aea",
+      "name": "Define Searches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        48,
+        -608
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://jsearch.p.rapidapi.com/search-v2",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "={{ $json.query }}"
+            },
+            {
+              "name": "page",
+              "value": "1"
+            },
+            {
+              "name": "num_pages",
+              "value": "2"
+            },
+            {
+              "name": "date_posted",
+              "value": "today"
+            },
+            {
+              "name": "remote_jobs_only",
+              "value": "true"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-RapidAPI-Host",
+              "value": "jsearch.p.rapidapi.com"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {}
+          }
+        }
+      },
+      "id": "25951c83-2663-4fe6-b853-a6ec37cfeaab",
+      "name": "Fetch Jobs from JSearch",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        192,
+        -448
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "notes": "Retries 3x. A failure here means fewer jobs, never duplicated ones — so it is safe to continue."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---------------------------------------------------------------\n// 1) Job IDs already in the sheet, so we never append the same job twice\n//    (and never overwrite a row whose Status the user has edited).\n// ---------------------------------------------------------------\nlet existingIds = new Set();\ntry {\n  existingIds = new Set(\n    $('Read Existing Jobs')\n      .all()\n      .map((item) => String(item.json.Job_ID))\n      .filter((id) => id && id !== 'undefined')\n  );\n} catch (e) {\n  // FAIL CLOSED. If we cannot read what is already in the sheet, we must not\n  // write to it. Swallowing this and carrying on with an empty set would make\n  // every job look new: the whole sheet gets re-appended and the digest emails\n  // back dozens of jobs already seen. A loud failure beats a corrupted sheet.\n  throw new Error(\n    'Could not read the existing jobs sheet; aborting so nothing is duplicated. ' + e.message\n  );\n}\n\nconst cleanString = (text) => {\n  if (text === null || text === undefined) return 'Not specified';\n  return String(text).trim().replace(/[\\r\\n]+/g, ' ');\n};\n\n// ---------------------------------------------------------------\n// 2) Collect jobs from every search (one API response per query)\n// ---------------------------------------------------------------\nconst allJobs = [];\nfor (const item of $input.all()) {\n  const response = item.json ?? {};\n  const jobArray = Array.isArray(response.data)\n    ? response.data\n    : (response.data?.jobs ?? []);\n  if (Array.isArray(jobArray)) allJobs.push(...jobArray);\n}\n\nif (allJobs.length === 0) {\n  return []; // nothing today: end quietly rather than emailing an empty digest\n}\n\n// ---------------------------------------------------------------\n// 3) Normalize, dedupe within the batch, and filter against the sheet\n// ---------------------------------------------------------------\nconst seenInBatch = new Set();\nconst results = [];\n\nfor (const job of allJobs) {\n  const id = cleanString(job.job_id);\n  if (!id || id === 'Not specified') continue;\n  // The same job can come back from more than one query, hence seenInBatch.\n  if (seenInBatch.has(id) || existingIds.has(id)) continue;\n  seenInBatch.add(id);\n\n  const city = job.job_city || '';\n  const country = job.job_country || '';\n  let location = `${city}${city && country ? ', ' : ''}${country}`;\n  if (!location) location = 'Remote / Not specified';\n\n  let employment = cleanString(job.job_employment_type).toLowerCase();\n  if (employment.includes('full')) employment = 'Full-Time';\n  else if (employment.includes('part')) employment = 'Part-Time';\n  else if (employment.includes('contract')) employment = 'Contract';\n  else employment = cleanString(job.job_employment_type);\n\n  let posted = 'Recent';\n  if (job.job_posted_at_datetime_utc) {\n    posted = String(job.job_posted_at_datetime_utc).split('T')[0];\n  }\n\n  results.push({\n    json: {\n      Job_ID: id,\n      Title: cleanString(job.job_title),\n      Company: cleanString(job.employer_name || 'Not specified'),\n      Location: location,\n      Type: employment,\n      URL: job.job_apply_link || job.job_google_link || 'No URL',\n      Posted_Date: posted,\n      Status: 'Pending',\n    },\n  });\n}\n\nreturn results;\n"
+      },
+      "id": "40689f54-ca03-4611-8304-705dfb0e994f",
+      "name": "Normalize & Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        -448
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Job_ID",
+              "displayName": "Job_ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Title",
+              "displayName": "Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Location",
+              "displayName": "Location",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Type",
+              "displayName": "Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "URL",
+              "displayName": "URL",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Posted_Date",
+              "displayName": "Posted_Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "890334a9-e01c-4ab3-ae20-93c70d1c49a6",
+      "name": "Append New Jobs",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        592,
+        -448
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// New jobs only — this node runs downstream of the append, so if nothing was\n// new, it never runs and no email goes out.\nconst newJobs = $input.all().map((i) => i.json);\n\n// Descriptions live in the raw API response, indexed by job_id.\nlet descById = {};\ntry {\n  for (const item of $('Fetch Jobs from JSearch').all()) {\n    const raw = item.json;\n    const rawJobs = Array.isArray(raw.data) ? raw.data : (raw.data?.jobs ?? []);\n    for (const j of rawJobs) descById[String(j.job_id)] = j.job_description || '';\n  }\n} catch (e) {}\n\n// Job titles and company names are third-party input going into an HTML email.\n// Escape them.\nconst esc = (s) =>\n  String(s || '')\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n\nconst snippet = (s, n = 260) => {\n  const clean = String(s || '').replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();\n  if (!clean) return 'No description available.';\n  return clean.length > n ? esc(clean.slice(0, n)) + '…' : esc(clean);\n};\n\nconst sheetUrl =\n  'https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit';\n\n// Table-based layout: the only thing Outlook reliably renders.\nconst cards = newJobs\n  .map((o) => {\n    const desc = snippet(descById[String(o.Job_ID)]);\n    const url = o.URL && o.URL !== 'No URL' ? o.URL : sheetUrl;\n    return `\n  <tr><td style=\"padding:0 0 16px 0;\">\n    <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ffffff;border:1px solid #e8e8ee;border-radius:12px;\">\n      <tr><td style=\"padding:20px 22px;\">\n        <div style=\"font:600 17px/1.35 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#16161d;\">${esc(o.Title)}</div>\n        <div style=\"font:500 13px/1.4 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#6b6b76;margin:4px 0 12px;\">${esc(o.Company)} · ${esc(o.Location)}${o.Type ? ' · ' + esc(o.Type) : ''}</div>\n        <div style=\"font:400 14px/1.6 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#3f3f49;margin-bottom:16px;\">${desc}</div>\n        <a href=\"${esc(url)}\" style=\"display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;font:600 13px/1 -apple-system,Segoe UI,Roboto,Arial,sans-serif;padding:11px 18px;border-radius:8px;\">View job →</a>\n      </td></tr>\n    </table>\n  </td></tr>`;\n  })\n  .join('');\n\nconst html = `<!doctype html>\n<html><body style=\"margin:0;padding:0;background:#f4f4f7;\">\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#f4f4f7;padding:32px 12px;\">\n<tr><td align=\"center\">\n<table role=\"presentation\" width=\"600\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:600px;width:100%;\">\n  <tr><td style=\"padding:0 4px 22px;\">\n    <div style=\"font:700 22px/1.3 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#16161d;\">New job openings</div>\n    <div style=\"font:400 14px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#6b6b76;margin-top:4px;\">${newJobs.length} ${newJobs.length === 1 ? 'opening' : 'openings'} found · Full Stack .NET (remote)</div>\n  </td></tr>\n  ${cards}\n  <tr><td style=\"padding:8px 4px 0;\">\n    <a href=\"${sheetUrl}\" style=\"display:inline-block;background:#16161d;color:#ffffff;text-decoration:none;font:600 13px/1 -apple-system,Segoe UI,Roboto,Arial,sans-serif;padding:12px 20px;border-radius:8px;\">Open the full Google Sheet →</a>\n  </td></tr>\n  <tr><td style=\"padding:24px 4px 0;\">\n    <div style=\"font:400 12px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#a0a0aa;\">Automated digest generated by an n8n workflow.</div>\n  </td></tr>\n</table>\n</td></tr>\n</table>\n</body></html>`;\n\nreturn [{ json: { html, count: newJobs.length } }];\n"
+      },
+      "id": "cd329bf9-eecf-49bd-961f-af5effc58377",
+      "name": "Build Digest Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        784,
+        -448
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "your-email@example.com",
+        "subject": "={{ $json.count }} new Full Stack .NET opening(s) — daily digest",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "6fd44c1a-4375-4ed8-8a58-11ebc249a280",
+      "name": "Send Digest Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1024,
+        -400
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Every Morning at 7": {
+      "main": [
+        [
+          {
+            "node": "Read Existing Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Existing Jobs": {
+      "main": [
+        [
+          {
+            "node": "Define Searches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Define Searches": {
+      "main": [
+        [
+          {
+            "node": "Fetch Jobs from JSearch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Jobs from JSearch": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "Append New Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append New Jobs": {
+      "main": [
+        [
+          {
+            "node": "Build Digest Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Digest Email": {
+      "main": [
+        [
+          {
+            "node": "Send Digest Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "nodeGroups": []
+}

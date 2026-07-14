@@ -1,0 +1,11 @@
+# Local agent / editor config — not part of the deliverable
+CLAUDE.md
+.claude/
+.idea/
+.vscode/
+
+# Secrets never belong in this repo: credentials live inside n8n, by name.
+.env
+.env.*
+*.pem
+*.crt

@@ -18,23 +18,7 @@ Every day at 07:00:
 
 If nothing new turned up, no email is sent.
 
-```
-Schedule (07:00)
-      ↓
-Read Existing Jobs ──── Google Sheets
-      ↓
-Define Searches ─────── 3 queries → 3 items
-      ↓
-Fetch Jobs ──────────── JSearch API (retries 3×, continues on failure)
-      ↓
-Normalize & Deduplicate ─ fails closed if the sheet is unreadable
-      ↓                    (returns nothing if there are no new jobs)
-Append New Jobs ─────── Google Sheets
-      ↓
-Build Digest Email ──── HTML, escaped
-      ↓
-Send Digest Email ───── Gmail
-```
+![The workflow on the n8n canvas](docs/workflow-canvas.png)
 
 ---
 
